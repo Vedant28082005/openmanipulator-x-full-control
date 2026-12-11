@@ -1,0 +1,5 @@
+# Passes the U2D2 serial adapter into the container.
+services:
+  omx:
+    devices:
+      - ${OMX_PORT:-/dev/ttyUSB0}:/dev/ttyUSB0

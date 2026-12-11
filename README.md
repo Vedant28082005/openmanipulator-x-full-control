@@ -100,6 +100,8 @@ cd openmanipulator-x-full-control
 pip install -r requirements.txt
 ```
 
+To run on Windows with Docker, see [DOCKER.md](DOCKER.md).
+
 ## Quick start
 
 1. **Generate the MuJoCo model** from the URDF (only needed once, or after

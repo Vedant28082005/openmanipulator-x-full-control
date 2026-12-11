@@ -1,0 +1,10 @@
+# Simulation only. Add compose.arm.yaml to talk to the real arm (see DOCKER.md).
+services:
+  omx:
+    build: .
+    image: omx
+    environment:
+      DISPLAY: ${DISPLAY:-:0}
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix
+      - ./recordings:/app/recordings
