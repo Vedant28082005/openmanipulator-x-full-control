@@ -30,7 +30,6 @@ import pygame
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-import web_app
 from dynamixel_sdk import (PortHandler, PacketHandler, GroupSyncWrite, GroupSyncRead,
                            DXL_LOBYTE, DXL_HIBYTE, DXL_LOWORD, DXL_HIWORD)
 
@@ -44,6 +43,8 @@ PROTOCOL_VERSION = 2.0
 # joint1, joint2, joint3, joint4, gripper (single motor drives both fingers)
 DXL_IDS = [11, 12, 13, 14, 15]
 
+ADDR_DRIVE_MODE = 10            # EEPROM: bit 2 selects time-based profile
+DRIVE_MODE_TIME_PROFILE = 0x04
 ADDR_OPERATING_MODE = 11
 ADDR_CURRENT_LIMIT = 38
 ADDR_MIN_POSITION_LIMIT = 48
@@ -67,53 +68,41 @@ TICKS_PER_REV = 4096
 CENTER_TICK = 2048
 GRIPPER_ID = 15
 
-# Per DYNAMIXEL's own docs and the ROBOTIS community forum, the
-# Profile Velocity/Acceleration combination is what determines vibration
-# and noise during motion - and if the profile's speed cap is LOWER than
-# the rate the goal position is actually being pushed forward at (which is
-# what continuous jogging does), the servo can never catch up to a
-# receding goal: it keeps re-triggering its acceleration ramp on every
-# 20 Hz update instead of settling into one smooth trapezoid. That
-# mismatch was the direct cause of the "shaky/vibrating" feel during jogging.
-#   old PROFILE_VELOCITY=40 raw -> 0.96 rad/s cap, but jog commands up to
-#   1.5 rad/s (JOINT_SPEED / GAMEPAD_JOINT_RATE) - the servo was literally
-#   incapable of keeping pace with its own goal.
-# 150 raw -> ~3.6 rad/s cap, ~2.4x headroom over the fastest jog rate, so
-# the servo is never the bottleneck. Acceleration scaled up by the same
-# ratio so the ramp itself doesn't become the new mismatch.
-#   40  raw = 0.96 rad/s = 0.64x the max jog rate -> servo LAGS behind its
-#                          own goal and re-accelerates constantly (original bug)
-#   70  raw = 1.68 rad/s = 1.12x -> still travelling when the next goal
-#                          arrives, so motion is continuous  <-- what we want
-#   150 raw = 3.60 rad/s = 2.40x -> finishes each 33 ms step early and sits
-#                          idle waiting, i.e. stop/start micro-stutter
-# ROBOTIS: "when a DYNAMIXEL receives an updated Goal Position while it is
-# moving toward the previous one, velocity is adjusted smoothly" - that only
-# holds while it is STILL MOVING, hence matching the cap to the jog rate.
-PROFILE_VELOCITY = 70
-PROFILE_ACCELERATION = 40
-
-# Position-loop PID gains for the ARM joints (11-14). The XM430 ships with
-# P=800, I=0, and - critically - **D=0**, i.e. NO damping in the position
-# loop at all. ROBOTIS's own open_manipulator firmware never overrides
-# these, so this arm has been running undamped. Per ROBOTIS's PID tuning
-# guide (robotis.us/pid-tuning-for-dynamixel), D gain "adds damping by
-# reacting to how fast the error changes... reduces overshoot and improves
-# settling near the target" - with D=0 a joint carrying real load hunts
-# around its goal instead of settling, which is why IDs 11 (base yaw
-# carrying the whole arm) and 12 (shoulder holding it against gravity)
-# vibrate at rest while the lighter elbow/wrist don't.
+# Streaming profile - copied from ROBOTIS's own OpenManipulator-X controller
+# (github.com/ROBOTIS-GIT/open_manipulator, open_manipulator_libs/src/
+# dynamixel.cpp, class JointDynamixelProfileControl - the one the shipped
+# product instantiates). Their design, and now ours:
 #
-# TUNING, if the defaults below aren't right for your arm:
-#   still vibrating  -> raise POSITION_D_GAIN (try +400 at a time)
-#   buzzing / harsh  -> too much D, lower it; D amplifies sensor noise
-#   sagging or soft  -> raise POSITION_P_GAIN back toward/above 800
-# P is left at the factory 800 deliberately: lowering it is the other
-# documented way to kill oscillation, but it also weakens the arm's hold
-# against gravity, so damping first is the safer lever.
+#   * Drive Mode bit 2 set = TIME-based profile. Profile Velocity(112) then
+#     means "this move takes N milliseconds" and Profile Acceleration(108)
+#     "of which N ms is the accel ramp" - not a speed cap and accel rate.
+#   * Each streamed goal is a mini-trajectory lasting 3x the streaming
+#     period, with accel time 1x the period (they run 10 ms / 30 / 10;
+#     our hardware loop is 33 ms, so 100 / 33).
+#
+# Why this is the design that works: a new goal always lands while the
+# previous mini-move is only ~1/3 complete, so the servo is permanently
+# mid-profile with continuous velocity. Under our old velocity-based profile
+# every re-written goal restarted a speed-capped ramp (accel 40 = 15 rad/s^2
+# meant 112 ms just to reach cruise, re-planned every 33 ms) - the motor
+# lived in its own accel phase, lagging the setpoint and lurching to catch
+# up, which loaded poses turned into visible oscillation.
+#
+# Time-based constraint from the e-manual: accel time <= half the duration.
+PROFILE_VELOCITY = 100      # ms per streamed mini-move (3x the 33 ms hw loop)
+PROFILE_ACCELERATION = 33   # ms of that spent accelerating (1x the hw loop)
+
+# Position-loop PID gains for the ARM joints (11-14). ROBOTIS's own
+# OpenManipulator controller leaves these at FACTORY DEFAULTS (P=800, I=0,
+# D=0) - it never writes them - and that controller runs this same hardware
+# smoothly. We previously forced D=1000 as a vibration fix; live A/B testing
+# on this arm showed D made no measurable difference to the standstill
+# oscillation (which turned out to be independent of gains entirely), so we
+# now match the reference design. The tuning panel can still change any of
+# these at runtime if a specific arm needs it.
 POSITION_P_GAIN = 800   # factory default
 POSITION_I_GAIN = 0     # factory default
-POSITION_D_GAIN = 1000  # factory default is 0 - this is the fix
+POSITION_D_GAIN = 0     # factory default, same as the official controller
 
 # Gripper: these are ROBOTIS's own official values, taken directly from
 # open_manipulator_libs (github.com/ROBOTIS-GIT/open_manipulator, noetic
@@ -179,10 +168,6 @@ GRIPPER_ACTION_SETTLE = 1.0  # seconds to hold after a scripted gripper close/op
 # desktop behaviour exactly as it was.
 class Options:
     viewer = True       # show the MuJoCo 3D window
-    panel = True        # show the Tk control panel
-    web = True          # serve the mobile web panel
-    port = None         # None -> web_app.WEB_PORT
-    bind = None         # None -> web_app.WEB_BIND
 
 
 OPTS = Options()
@@ -404,6 +389,17 @@ class HardwareLink:
             self.packet.write1ByteTxRx(self.port, dxl_id, ADDR_TORQUE_ENABLE, 0)
             if dxl_id == GRIPPER_ID:
                 continue  # gripper gets its own profile/gain setup below
+            # Time-based profile (Drive Mode bit 2), same as ROBOTIS's own
+            # controller. Drive Mode is EEPROM: written only when it differs,
+            # so this costs one flash write ever, not one per connect. Torque
+            # is off here (just disabled above), which EEPROM writes require.
+            mode, cr, err = self.packet.read1ByteTxRx(self.port, dxl_id, ADDR_DRIVE_MODE)
+            if cr == 0 and not (mode & DRIVE_MODE_TIME_PROFILE):
+                wcr, werr = self.packet.write1ByteTxRx(
+                    self.port, dxl_id, ADDR_DRIVE_MODE, mode | DRIVE_MODE_TIME_PROFILE)
+                if wcr != 0 or werr != 0:
+                    self.status_cb(f"ID {dxl_id}: could not set time-based profile "
+                                   f"(comm={wcr}, err={werr}) - motion may stutter")
             self.packet.write4ByteTxRx(self.port, dxl_id, ADDR_PROFILE_VELOCITY, PROFILE_VELOCITY)
             self.packet.write4ByteTxRx(self.port, dxl_id, ADDR_PROFILE_ACCELERATION, PROFILE_ACCELERATION)
             self._write_position_gains(dxl_id)
@@ -656,8 +652,8 @@ class HardwareLink:
             else:
                 self.packet.write4ByteTxRx(self.port, dxl_id, ADDR_PROFILE_VELOCITY, PROFILE_VELOCITY)
                 self.packet.write4ByteTxRx(self.port, dxl_id, ADDR_PROFILE_ACCELERATION, PROFILE_ACCELERATION)
-                # Position gains are RAM too - a reboot resets D back to 0,
-                # which would silently bring the vibration straight back.
+                # Position gains are RAM - re-apply so a rebooted motor
+                # matches whatever the rest of the arm is running.
                 self._write_position_gains(dxl_id)
             # The motor lost its goal position across the reboot, so the
             # deadband cache below is stale - force the next write through.
@@ -741,8 +737,8 @@ class DigitalTwinApp:
         self.gamepad_torque_was_pressed = False
 
         # Gamepad ownership: ONLY the sim thread may touch pygame.joystick or
-        # the Joystick object. Everything else (the Connect button, the web
-        # API) asks by setting this event, and the sim loop performs the
+        # the Joystick object. Everything else (the Connect button)
+        # asks by setting this event, and the sim loop performs the
         # rescan itself on its next iteration.
         #
         # This is not stylistic. pygame.joystick.quit() invalidates every live
@@ -817,19 +813,8 @@ class DigitalTwinApp:
         self._poll_ee_readout()
         self._poll_feedback_readout()
         self._poll_gamepad_readout()
-        self._poll_web_readout()
 
         root.protocol("WM_DELETE_WINDOW", self.on_close)
-
-        # Mobile control panel. Started last so it can never delay the
-        # desktop UI coming up, and failure to bind is non-fatal - the
-        # desktop app stays fully usable without it.
-        self.web = None
-        if OPTS.web:
-            self.web = web_app.start(
-                self, sys.modules[__name__],
-                port=OPTS.port if OPTS.port is not None else web_app.WEB_PORT,
-                bind=OPTS.bind if OPTS.bind is not None else web_app.WEB_BIND)
 
     def _bind_keyboard(self):
         self.root.bind_all("<KeyPress>", self._on_key_press)
@@ -959,7 +944,7 @@ class DigitalTwinApp:
 
         self.mirror_var = tk.BooleanVar(value=False)
         self.mirror_check = ttk.Checkbutton(
-            fb, text="Mirror mode - the REAL arm drives the twin (stops sending commands)",
+            fb, text="Hand-guide mode - stop sending commands; sliders follow the real arm",
             variable=self.mirror_var, command=self.on_toggle_mirror)
         self.mirror_check.grid(row=len(JOINT_SPECS) + 1, column=0, columnspan=4, sticky="w", padx=8, pady=(6, 2))
 
@@ -1055,9 +1040,10 @@ class DigitalTwinApp:
 
         ttk.Label(tune, wraplength=600, foreground="#444", text=(
             "All four apply instantly with torque on - no restart. "
-            "Vibrating at rest: lower P in ~200 steps (800->600->400), stop when the buzz goes. "
-            "Stuttering while moving: Vel too HIGH makes it finish each step early and wait "
-            "(70 tracks a 1.5 rad/s jog); too LOW makes it lag behind.")).grid(
+            "Time-based profile (official ROBOTIS scheme): Vel = duration of each "
+            "streamed mini-move in ms (100 = smooth overlap at the 30 Hz stream), "
+            "Acc = its accel ramp in ms (keep <= half of Vel). "
+            "Gains are factory defaults, same as the stock controller.")).grid(
             row=1, column=0, columnspan=12, sticky="w", padx=8, pady=(0, 4))
 
         self.tune_status_var = tk.StringVar(value="Connect to enable live tuning.")
@@ -1085,18 +1071,6 @@ class DigitalTwinApp:
         self.gamepad_raw_var = tk.StringVar(value="")
         ttk.Label(gp, textvariable=self.gamepad_raw_var, wraplength=560, foreground="#555").grid(
             row=3, column=0, columnspan=4, sticky="w", padx=8, pady=(0, 6))
-
-        remote = ttk.LabelFrame(self.container, text="Remote Access (mobile web panel)")
-        remote.grid(row=9, column=0, sticky="ew", **pad)
-
-        self.web_url_var = tk.StringVar(value="Web panel starting...")
-        ttk.Label(remote, textvariable=self.web_url_var, wraplength=600,
-                  font=("TkDefaultFont", 10, "bold")).grid(
-            row=0, column=0, sticky="w", padx=8, pady=(6, 2))
-
-        self.web_info_var = tk.StringVar(value="")
-        ttk.Label(remote, textvariable=self.web_info_var, wraplength=600,
-                  foreground="#444").grid(row=1, column=0, sticky="w", padx=8, pady=(0, 6))
 
         kb = ttk.LabelFrame(self.container, text="Keyboard Controls (click the window first to give it focus)")
         kb.grid(row=2, column=0, sticky="ew", **pad)
@@ -1380,8 +1354,7 @@ class DigitalTwinApp:
         # Reuses self.homing as the busy flag, same "one thing owns the
         # target" lockout _go_home_worker uses - every gate that already
         # checks self.homing (jog, the gamepad Y binding, Home's own guard)
-        # then also backs off for a running Pick & Place, at the cost of the
-        # web UI's "HOMING" pill showing during one too. A second flag that
+        # then also backs off for a running Pick & Place. A second flag that
         # would always agree with this one isn't worth carrying.
         self.homing = True
         self.root.after(0, lambda: self.home_btn.config(state="disabled"))
@@ -1462,31 +1435,6 @@ class DigitalTwinApp:
         self.connect_btn.config(state="normal")
         self.set_status(f"Disconnected - {DEVICENAME} is free (e.g. for DYNAMIXEL Wizard). "
                         f"Click Connect to resume.")
-
-    def _poll_web_readout(self):
-        """Keep the desktop panel's Remote Access section current.
-
-        Reads the same snapshot the phone polls, so if this section looks
-        wrong the phone is seeing exactly the same wrong thing."""
-        host = {}
-        if getattr(self, "web", None) is not None:
-            with self.web_state_lock:
-                host = (self.web_state or {}).get("host", {})
-        if not host:
-            self.web_url_var.set("Web panel not running (--no-web, or the port was busy)")
-            self.web_info_var.set("")
-        else:
-            auth = "token required" if host["auth"] else "NO AUTH - trusted network only"
-            self.web_url_var.set(f"http://{host['ip']}:{host['port']}/    ({auth})")
-            temp = f"   CPU {host['cpu_c']}C" if host.get("cpu_c") is not None else ""
-            mins, secs = divmod(host["uptime_s"], 60)
-            hours, mins = divmod(mins, 60)
-            self.web_info_var.set(
-                f"host {host['name']}   up {hours}h{mins:02d}m{secs:02d}s{temp}   "
-                f"feedback {host['feedback_hz']:.0f} Hz / record {host['record_hz']:.0f} Hz   "
-                f"viewer {'on' if host['viewer'] else 'off'}")
-        if not self.stop_event.is_set():
-            self.root.after(1000, self._poll_web_readout)
 
     def _poll_feedback_readout(self):
         """Refresh the feedback table from whatever the sim loop last read."""
@@ -1985,7 +1933,7 @@ class DigitalTwinApp:
 
     def save_recording_to(self, path):
         """Serialize the current frames to `path`. Shared by the Tk save
-        dialog and the web API, so both write the identical format."""
+        dialog and any other caller, so both write the identical format."""
         with self.lock:
             payload = {
                 "joints": [spec[0] for spec in JOINT_SPECS],
@@ -2010,7 +1958,7 @@ class DigitalTwinApp:
         self.load_recording_from(path)
 
     def load_recording_from(self, path):
-        """Load frames from `path`. Shared by the Tk load dialog and the web
+        """Load frames from `path`. Shared by the Tk load dialog and the gamepad
         API. Returns True on success; status text explains any failure."""
         try:
             with open(path) as f:
@@ -2191,6 +2139,22 @@ class DigitalTwinApp:
             self.target[ctrl_idx] = max(lo, min(hi, self.target[ctrl_idx]))
         self.root.after(0, self._refresh_sliders_from_target)
 
+    def _twin_pose_from_ticks(self, ticks, grip_lo_tick, grip_hi_tick):
+        """Measured arm pose as a 6-vector matching self.target's layout, or
+        None when the feedback doesn't cover every motor (dropped read,
+        not connected). Ticks come from the arm's own encoders."""
+        if not ticks or not all(i in ticks for i in DXL_IDS):
+            return None
+        pose = np.zeros(6)
+        for label, ctrl_idx, dxl_id, lo, hi, kind in JOINT_SPECS:
+            if kind == "gripper":
+                pose[ctrl_idx] = tick_to_gripper(ticks[dxl_id], lo, hi,
+                                                 grip_lo_tick, grip_hi_tick)
+            else:
+                pose[ctrl_idx] = tick_to_rad(ticks[dxl_id])
+        pose[5] = pose[4]      # gripper_right mirrors gripper_left
+        return pose
+
     def _sim_loop(self):
         """Motion + rendering only - deliberately contains NO serial I/O.
 
@@ -2305,7 +2269,7 @@ class DigitalTwinApp:
                         #    cross-thread call here queues on the Tk loop, but an
                         #    E-STOP must not wait behind whatever that thread is
                         #    doing - mid-home-ramp it is busy pushing widget
-                        #    updates. Its own thread, exactly as the web panel's
+                        #    updates. Its own thread, like the on-screen
                         #    E-STOP already does. on_estop only flips torque via
                         #    the hardware lock and touches no widget.
                         #
@@ -2399,8 +2363,24 @@ class DigitalTwinApp:
                         # has to be enforced manually every tick).
                         self.target[5] = self.target[4]
                         target_snapshot = np.copy(self.target)
+                        ticks_snapshot = dict(self.present_ticks) if self.hw.connected else None
+                        grip_lo_tick, grip_hi_tick = self.gripper_tick_at_lo, self.gripper_tick_at_hi
 
-                    clipped = np.clip(target_snapshot, self.model.jnt_range[:6, 0], self.model.jnt_range[:6, 1])
+                    # THE TWIN SHOWS REALITY, NOT THE COMMAND. Input flows
+                    # user -> target -> hardware goals, and the sim renders the
+                    # encoder feedback coming back from the arm. So the 3D view
+                    # is always the arm's actual measured pose - including
+                    # anything the command never asked for (oscillation, sag, a
+                    # collision, hand-guiding). Only with no arm connected does
+                    # the twin follow the target, so simulation-only mode still
+                    # works.
+                    pose = None
+                    if ticks_snapshot is not None:
+                        pose = self._twin_pose_from_ticks(ticks_snapshot, grip_lo_tick, grip_hi_tick)
+                    if pose is None:
+                        pose = target_snapshot
+
+                    clipped = np.clip(pose, self.model.jnt_range[:6, 0], self.model.jnt_range[:6, 1])
                     self.data.ctrl[:6] = clipped
                     # Advance sim time by the real time that passed, in the
                     # model's own fixed timestep, so the twin tracks the wall
@@ -2506,8 +2486,6 @@ class DigitalTwinApp:
 
     def on_close(self):
         self.stop_event.set()
-        if getattr(self, "web", None) is not None:
-            self.web.shutdown()
         self.hw.disconnect()
         pygame.joystick.quit()
         pygame.quit()
@@ -2518,40 +2496,17 @@ def _parse_args(argv):
     import argparse
     ap = argparse.ArgumentParser(
         prog="digital_twin_gui.py",
-        description="OpenManipulator-X digital twin: MuJoCo sim, desktop panel "
-                    "and mobile web control, all driving one arm.")
+        description="OpenManipulator-X digital twin: MuJoCo sim and desktop panel "
+                    "driving one arm.")
     ap.add_argument("--no-viewer", action="store_true",
-                    help="don't open the MuJoCo 3D window (saves a lot of CPU "
-                         "on a Raspberry Pi, which has no usable GL driver for it)")
-    ap.add_argument("--no-panel", action="store_true",
-                    help="hide the Tk control panel window; the app still runs "
-                         "and the web panel still works")
-    ap.add_argument("--headless", action="store_true",
-                    help="shorthand for --no-viewer --no-panel: web control only. "
-                         "Still needs an X display for Tk's event loop - run it "
-                         "under Xvfb (the Pi installer sets this up).")
-    ap.add_argument("--no-web", action="store_true",
-                    help="don't serve the mobile web panel")
-    ap.add_argument("--port", type=int, default=None, help="web panel port (default 8080)")
-    ap.add_argument("--bind", default=None,
-                    help="web panel bind address (default 0.0.0.0; use 127.0.0.1 "
-                         "to accept only local/tunnelled connections)")
+                    help="don't open the MuJoCo 3D window")
     return ap.parse_args(argv)
 
 
 if __name__ == "__main__":
     args = _parse_args(sys.argv[1:])
-    OPTS.viewer = not (args.no_viewer or args.headless)
-    OPTS.panel = not (args.no_panel or args.headless)
-    OPTS.web = not args.no_web
-    OPTS.port = args.port
-    OPTS.bind = args.bind
+    OPTS.viewer = not args.no_viewer
 
     root = tk.Tk()
-    if not OPTS.panel:
-        # Withdrawn, not destroyed: every status update and cross-thread call
-        # in this app is scheduled through root.after(), so the Tk event loop
-        # has to keep running even when nobody is looking at the window.
-        root.withdraw()
     app = DigitalTwinApp(root)
     root.mainloop()
